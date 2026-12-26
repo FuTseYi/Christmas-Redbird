@@ -50,4 +50,5 @@ export function updateDemo(dt, pickFocusTarget) {
 
 function onEnter(mode, pickFocusTarget) {
     STATE.focusTarget = mode === 'FOCUS' ? pickFocusTarget() : null;
+    if (mode === 'FOCUS' && !STATE.focusTarget) STATE.mode = 'TREE';
 }

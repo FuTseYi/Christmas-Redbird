@@ -5,7 +5,6 @@ import * as THREE from 'three';
 import { CONFIG } from './config.js';
 import { mainGroup } from './scene.js';
 import { Particle, particleSystem } from './particle.js';
-import { createPlaceholderTexture } from './utils.js';
 
 /**
  * 黄金角。照片沿螺旋排布时只按高度算角度会退化：
@@ -20,9 +19,9 @@ const textureLoader = new THREE.TextureLoader();
 // 框体几何/材质共享，每张照片只新建一个平面
 const FRAME_GEO = new THREE.BoxGeometry(1.4, 1.4, 0.05);
 const FRAME_MAT = new THREE.MeshStandardMaterial({
-    color: CONFIG.colors.champagneGold,
-    metalness: 1.0,
-    roughness: 0.1,
+    color: 0xffd172,
+    metalness: 0.48,
+    roughness: 0.28,
 });
 
 let layoutQueued = false;
@@ -35,34 +34,15 @@ export function photoCount() {
     return photoMeshGroup.children.length;
 }
 
-/**
- * 启动时加载照片。
- *
- * 旧版本会盲扫 `./images/(1..200).jpg`，失败再试 `.png` —— 每次打开页面最多
- * 400 个 404，控制台和 Network 面板直接被刷满。现在改成读一个可选的
- * manifest.json：文件不存在就静默回退到示例图。
- */
 export async function loadInitialPhotos() {
-    const local = await readManifest();
-
-    if (local.length) {
-        await Promise.all(local.map((name) => loadPhoto(`./images/${name}`)));
-    } else {
-        await Promise.all(CONFIG.preload.fallbackImages.map((url) => loadPhoto(url)));
-    }
-
-    // 一张都没加载成功（离线、或者外链图床挂了）就用本地生成的占位图兜底
-    if (photoCount() === 0) {
-        console.info('[tree] 未加载到任何照片，已挂上占位图。把照片放进 ./images/ 并列进 manifest.json 即可替换。');
-        for (let i = 0; i < CONFIG.photos.placeholderCount; i++) {
-            addPhotoToScene(createPlaceholderTexture(i));
-        }
+    for (const name of (await readManifest()).slice(0, CONFIG.photos.maxCount)) {
+        await loadPhoto('./images/' + name);
     }
 }
 
 async function readManifest() {
     try {
-        const res = await fetch(CONFIG.preload.manifest, { cache: 'no-cache' });
+        const res = await fetch('./images/manifest.json', { cache: 'no-cache' });
         if (!res.ok) return [];
         const list = await res.json();
         return Array.isArray(list) ? list.filter((n) => typeof n === 'string') : [];
@@ -78,6 +58,15 @@ function loadPhoto(url) {
         textureLoader.load(
             url,
             (texture) => {
+                const image = texture.image;
+                const ratio = 1024 / Math.max(image.width, image.height);
+                if (ratio < 1) {
+                    const canvas = document.createElement('canvas');
+                    canvas.width = Math.max(1, Math.round(image.width*ratio));
+                    canvas.height = Math.max(1, Math.round(image.height*ratio));
+                    canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+                    texture.image = canvas;
+                }
                 texture.colorSpace = THREE.SRGBColorSpace;
                 addPhotoToScene(texture);
                 resolve(true);
@@ -120,7 +109,7 @@ export function addPhotoToScene(texture) {
     group.scale.setScalar(0.8);
 
     photoMeshGroup.add(group);
-    particleSystem.push(new Particle(group, 'PHOTO'));
+    particleSystem.push(new Particle(group));
 
     queueLayout();
     return true;
@@ -140,7 +129,7 @@ function queueLayout() {
 }
 
 export function updatePhotoLayout() {
-    const photos = particleSystem.filter((p) => p.type === 'PHOTO');
+    const photos = particleSystem;
     if (!photos.length) return;
 
     const fullH = CONFIG.particles.treeHeight;
@@ -153,13 +142,13 @@ export function updatePhotoLayout() {
 
         // 比树身半径再外扩 3，让照片浮在装饰物外面
         const r = Math.max(CONFIG.particles.treeRadius * (1.0 - normalizedH), 1.0) + 3.0;
-        const angle = normalizedH * Math.PI * 2 * CONFIG.photos.loops + i * GOLDEN_ANGLE;
+        const angle = Math.PI / 2 + (normalizedH-.5) * Math.PI * 2 * CONFIG.photos.loops + i * GOLDEN_ANGLE;
 
         p.posTree.set(Math.cos(angle) * r, y, Math.sin(angle) * r);
     });
 }
 
-export function handleImageUpload(event) {
+export async function handleImageUpload(event) {
     const files = Array.from(event.target.files || []).filter((f) => f.type.startsWith('image/'));
 
     // 必须在任何早退之前清空：否则用户选了一个筛完为空的文件夹（比如里面都是
@@ -178,22 +167,9 @@ export function handleImageUpload(event) {
         console.warn(`[tree] 选中 ${files.length} 张，只加载前 ${room} 张（上限 ${CONFIG.photos.maxCount}）`);
     }
 
-    files.slice(0, room).forEach((file) => {
-        // 用 object URL 而不是 FileReader 的 base64：后者会把整张图以字符串
-        // 形式多留一份在内存里，选文件夹时很容易把内存吃满。
+    for (const file of files.slice(0, room)) {
         const url = URL.createObjectURL(file);
-        textureLoader.load(
-            url,
-            (texture) => {
-                texture.colorSpace = THREE.SRGBColorSpace;
-                addPhotoToScene(texture);
-                URL.revokeObjectURL(url);
-            },
-            undefined,
-            () => {
-                console.warn(`[tree] 无法读取 ${file.name}`);
-                URL.revokeObjectURL(url);
-            }
-        );
-    });
+        try { await loadPhoto(url); }
+        finally { URL.revokeObjectURL(url); }
+    }
 }

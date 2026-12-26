@@ -4,10 +4,8 @@
  * 用户把自己的照片挂上树之后，最自然的下一步就是截图分享 —— 与其让他们
  * 用系统截图拍到一堆按钮，不如直接给一张干净的、带标题的成品图。
  */
-import { composer, renderer } from './scene.js';
-
-const TITLE = 'Merry Christmas';
-const WATERMARK = 'github.com/Timo8848/gesture-Christmas_tree-3d_with_photo';
+import { syncPixelSize } from './tree.js';
+import { scene, camera, renderer } from './scene.js';
 
 /**
  * @returns {Promise<boolean>} 是否成功触发保存
@@ -15,8 +13,12 @@ const WATERMARK = 'github.com/Timo8848/gesture-Christmas_tree-3d_with_photo';
 export async function saveImage() {
     const gl = renderer.domElement;
 
-    // WebGL 默认会在合成后清空绘制缓冲，所以必须在同一个任务里先重绘再取像素
-    composer.render();
+    // 导出时短暂提升画布分辨率，同时按相同比例放大星尘。
+    await document.fonts.ready;
+    const ratio = renderer.getPixelRatio();
+    renderer.setPixelRatio(Math.max(ratio, 2048/Math.max(innerWidth,innerHeight)));
+    syncPixelSize();
+    renderer.render(scene, camera);
 
     const canvas = document.createElement('canvas');
     canvas.width = gl.width;
@@ -24,6 +26,8 @@ export async function saveImage() {
     const ctx = canvas.getContext('2d');
 
     ctx.drawImage(gl, 0, 0);
+    renderer.setPixelRatio(ratio);
+    syncPixelSize();
     drawTitle(ctx, canvas.width, canvas.height);
 
     const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
@@ -60,26 +64,13 @@ function isIOS() {
 }
 
 function drawTitle(ctx, width, height) {
-    const scale = width / 1600;
-
+    const size = Math.min(height*.092, width*.122);
     ctx.textAlign = 'center';
-    ctx.shadowColor = 'rgba(252, 238, 167, 0.5)';
-    ctx.shadowBlur = 40 * scale;
-
-    const size = Math.round(52 * scale);
-    ctx.font = `400 ${size}px Cinzel, "Times New Roman", serif`;
-    ctx.letterSpacing = `${Math.round(6 * scale)}px`;
-
-    const gradient = ctx.createLinearGradient(0, 60 * scale, 0, 60 * scale + size);
-    gradient.addColorStop(0, '#ffffff');
-    gradient.addColorStop(1, '#eebb66');
-    ctx.fillStyle = gradient;
-    ctx.fillText(TITLE, width / 2, (60 + 52) * scale);
-
-    ctx.shadowBlur = 0;
-    ctx.letterSpacing = '0px';
-    ctx.font = `400 ${Math.round(14 * scale)}px ui-monospace, Menlo, monospace`;
-    ctx.fillStyle = 'rgba(212, 175, 55, 0.35)';
-    ctx.textAlign = 'right';
-    ctx.fillText(WATERMARK, width - 28 * scale, height - 24 * scale);
+    ctx.shadowColor = '#130e16';
+    ctx.shadowBlur = 8;
+    ctx.font = size + 'px Vibes';
+    ctx.fillStyle = '#ffe4a9';
+    ctx.fillText('Merry Christmas', width/2, height*.124);
+    ctx.font = Math.min(height*.022, width*.037) + 'px "Microsoft YaHei", sans-serif';
+    ctx.fillText(document.getElementById('subtitle').textContent, width/2, height*.18, width*.92);
 }

@@ -1,169 +1,199 @@
-/**
- * 树身：装饰物（方块 / 球 / 拐杖糖）、顶端的星星、悬浮金尘。
- *
- * 装饰物和金尘全部走 InstancedMesh：同一种「几何体 + 材质」的组合只提交一次
- * draw call。合起来 3500 个粒子从 3500 次 draw call 降到 6 次，
- * 这是中低端设备能跑满帧的关键。
- */
-import * as THREE from 'three';
-import { CONFIG } from './config.js';
-import { mainGroup, camera, clock } from './scene.js';
-import { Particle, particleSystem, registerInstancedMesh } from './particle.js';
-import { createCaneTexture } from './utils.js';
+import * as T from 'three';
+import { CONFIG, STATE } from './config.js';
+import { mainGroup, scene, camera, renderer } from './scene.js';
+import { createSnowflakeTexture } from './utils.js';
 
-let star = null;
+const { count, dustCount, treeHeight, treeRadius } = CONFIG.particles;
+const rand = Math.random;
+const tau = Math.PI * 2;
+const uniforms = {
+    pine: { value: new T.Color() }, light: { value: new T.Color() },
+    time: { value: 0 }, spread: { value: 0 }, reveal: { value: 1 }, pixels: { value: 1 },
+};
+const ornaments = [];
+const dummy = new T.Object3D();
+const star = new T.Group();
+const orb = new T.Group();
+const floor = new T.Group();
+let balls;
+
+export function setTheme(theme) {
+    STATE.theme = theme;
+    uniforms.pine.value.set(theme.pine).convertLinearToSRGB();
+    uniforms.light.value.set(theme.light).convertLinearToSRGB();
+    scene.getObjectByName('backdrop').material.uniforms.tint.value.set(theme.sky);
+    document.documentElement.style.setProperty('--gold', theme.light);
+    for (let i = 0; i < count; i++) {
+        balls.setColorAt(i, new T.Color(i % 4 < 2 ? theme.ball : i % 4 === 2 ? theme.light : '#fff4d5'));
+    }
+    balls.instanceColor.needsUpdate = true;
+}
+
+function polar(height, radius, angle) {
+    return new T.Vector3(Math.cos(angle)*radius, (height-.5)*treeHeight, Math.sin(angle)*radius);
+}
+
+function ribbon(h) {
+    return polar(h, treeRadius * (1 - h) + .46, h * tau * 4.6 + 1);
+}
+
+// 每颗星尘的起点、终点和闪烁相位只生成一次，动画在顶点着色器里插值。
+function createStardust() {
+    const position = [], target = [], data = [];
+    const total = dustCount + 2700;
+    for (let i = 0; i < total; i++) {
+        const h = Math.pow(rand(), 1.28);
+        const a = rand() * tau;
+        let p, kind;
+        if (i < dustCount) {
+            const branch = (h * 9 + .09 * Math.sin(13*a) + rand()*.09) % 1;
+            const r = treeRadius * (1-h) * (.62 + .36 * (1-branch) + .1*rand());
+            p = polar(h, r * (rand() < .22 ? rand() : 1), a);
+            kind = rand() < .048 ? 1 : 0;
+        } else if (i < dustCount + 2000) {
+            const t = .025 + .94 * ((i-dustCount)+rand())/2000;
+            p = ribbon(t);
+            p.y += (rand()-.5) * (i % 4 ? .14 : .78);
+            kind = 2;
+        } else {
+            p = polar(h, treeRadius*(1-h) + rand()*4, a);
+            kind = 3;
+        }
+        position.push(...p.toArray());
+        const q = new T.Vector3().randomDirection().multiplyScalar(8 + 24*rand());
+        target.push(q.x*1.3, q.y*.72, q.z);
+        data.push(kind, rand(), rand());
+    }
+    const geometry = new T.BufferGeometry();
+    for (const [name, array] of Object.entries({ position, target, data })) {
+        geometry.setAttribute(name, new T.Float32BufferAttribute(array, 3));
+    }
+    const material = new T.ShaderMaterial({
+        uniforms, transparent: true, depthWrite: false, blending: T.AdditiveBlending,
+        vertexShader: `
+            attribute vec3 target, data;
+            uniform float spread, time, reveal, pixels;
+            uniform vec3 pine, light;
+            varying vec4 shade;
+            varying float sparkle;
+            void main() {
+                float delay = data.z*.4;
+                float m = smoothstep(delay,delay+.6,spread);
+                float h = position.y / 24. + .5;
+                float birth = smoothstep(h*.84,h*.84+.16,reveal);
+                vec3 p = mix(position, target, m);
+                float phase = data.y*122.;
+                p.y += m*sin(time*.6+phase);
+                if(data.x>2.5) p.y += sin(time*.6+phase)*.62;
+                p.xz *= 1.+(1.-birth)*.65;
+                vec4 mv = modelViewMatrix * vec4(p,1.);
+                gl_Position = projectionMatrix * mv;
+                float blink = .55+.45*sin(time*(1.5+data.z*2.)+phase);
+                bool leaf = data.x < .5;
+                float size = leaf ? 1.65+data.y*3. : 2.6+data.y*4.2;
+                sparkle = !leaf && data.y>.956 ? pow(blink,5.) : 0.;
+                gl_PointSize = max(1., (size+sparkle*22.)*pixels/(-mv.z));
+                vec3 color = leaf ? mix(pine,light,data.y*data.y*.38) : mix(light,vec3(1.),data.z*.18);
+                float intensity = leaf ? .26+.4*blink : .51+.8*blink;
+                if(data.x==2.) {
+                    intensity *= .67;
+                    color = mix(light*vec3(1.,.82,.48), vec3(1.), .07);
+                }
+                intensity *= 1.-.74*smoothstep(.68,1.,h)*(1.-m);
+                if(data.x>2.5) intensity *= .52;
+                shade = vec4(color, intensity*birth*(1.+.25*m));
+            }`,
+        fragmentShader: `
+            varying vec4 shade;
+            varying float sparkle;
+            void main() {
+                vec2 p = abs(gl_PointCoord-.5)*2.;
+                float r = length(p);
+                float core = exp(-r*r*10.) + .11*max(0.,1.-r);
+                float flare = max(0.,1.-r) * exp(-min(p.x,p.y)*24.);
+                gl_FragColor = vec4(shade.rgb, shade.a*(core+sparkle*flare));
+            }`,
+    });
+    mainGroup.add(new T.Points(geometry, material));
+}
+
+export function glow(parent, size, color, opacity) {
+    const sprite = new T.Sprite(new T.SpriteMaterial({
+        map: createSnowflakeTexture(), color, opacity, transparent: true,
+        blending: T.AdditiveBlending, depthWrite: false,
+    }));
+    sprite.scale.setScalar(size);
+    parent.add(sprite);
+    return sprite;
+}
 
 export function createTree() {
-    const caneCurve = new THREE.CatmullRomCurve3([
-        new THREE.Vector3(0, -0.5, 0),
-        new THREE.Vector3(0, 0.3, 0),
-        new THREE.Vector3(0.1, 0.5, 0),
-        new THREE.Vector3(0.3, 0.4, 0),
-    ]);
-
-    const geo = {
-        sphere: new THREE.SphereGeometry(0.5, 32, 32),
-        box: new THREE.BoxGeometry(0.55, 0.55, 0.55),
-        cane: new THREE.TubeGeometry(caneCurve, 16, 0.08, 8, false),
-    };
-
-    const mat = {
-        gold: new THREE.MeshStandardMaterial({
-            color: CONFIG.colors.champagneGold,
-            metalness: 1.0, roughness: 0.1,
-            envMapIntensity: 2.0,
-            emissive: 0x443300, emissiveIntensity: 0.3,
-        }),
-        green: new THREE.MeshStandardMaterial({
-            color: CONFIG.colors.deepGreen,
-            metalness: 0.2, roughness: 0.8,
-            emissive: 0x002200, emissiveIntensity: 0.2,
-        }),
-        red: new THREE.MeshPhysicalMaterial({
-            color: CONFIG.colors.accentRed,
-            metalness: 0.3, roughness: 0.2, clearcoat: 1.0,
-            emissive: 0x330000,
-        }),
-        cane: new THREE.MeshStandardMaterial({ map: createCaneTexture(), roughness: 0.4 }),
-    };
-
-    // 每种装饰物的出现权重，加起来是 1
-    const kinds = [
-        { type: 'BOX',          geo: geo.box,    mat: mat.green, weight: 0.40 },
-        { type: 'GOLD_BOX',     geo: geo.box,    mat: mat.gold,  weight: 0.30 },
-        { type: 'GOLD_SPHERE',  geo: geo.sphere, mat: mat.gold,  weight: 0.22 },
-        { type: 'RED',          geo: geo.sphere, mat: mat.red,   weight: 0.05 },
-        { type: 'CANE',         geo: geo.cane,   mat: mat.cane,  weight: 0.03 },
-    ];
-
-    // InstancedMesh 的容量必须提前确定，所以先掷骰子决定每种各有几个
-    const assignments = rollKinds(kinds, CONFIG.particles.count);
-
-    kinds.forEach((kind, k) => {
-        const total = assignments[k];
-        if (!total) return;
-
-        const instanced = makeInstancedMesh(kind.geo, kind.mat, total);
-
-        for (let i = 0; i < total; i++) {
-            const holder = new THREE.Object3D();
-            holder.scale.setScalar(0.4 + Math.random() * 0.5);
-            holder.rotation.set(Math.random() * 6, Math.random() * 6, Math.random() * 6);
-            particleSystem.push(new Particle(holder, kind.type, false, { mesh: instanced, index: i }));
-        }
-    });
-
-    star = createStar();
-    mainGroup.add(star);
-}
-
-/** 按权重把 total 个名额分配给各种装饰物。 */
-function rollKinds(kinds, total) {
-    const counts = new Array(kinds.length).fill(0);
-
-    for (let i = 0; i < total; i++) {
-        let r = Math.random();
-        let k = 0;
-        while (k < kinds.length - 1 && (r -= kinds[k].weight) >= 0) k++;
-        counts[k]++;
-    }
-
-    return counts;
-}
-
-function makeInstancedMesh(geometry, material, count) {
-    const mesh = new THREE.InstancedMesh(geometry, material, count);
-    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    // 粒子散开后会远超初始包围球，交给 GPU 画就好，不值得每帧重算
-    mesh.frustumCulled = false;
-    mainGroup.add(mesh);
-    return registerInstancedMesh(mesh);
-}
-
-/**
- * 让星星始终正对镜头。
- *
- * 星星是一个沿 Z 轴挤出的扁平五角星，而整棵树是持续自转的 —— 每转过 90°
- * 就会看到它的侧面，变成一块没有形状的金片。做成 billboard 之后，
- * 无论树怎么转、用户怎么拖动视角，星星都保持完整的五角形。
- */
-export function updateStar() {
-    if (!star) return;
-
-    star.lookAt(camera.position);
-
-    // 轻微的明暗呼吸，让树顶不至于死板
-    star.material.emissiveIntensity = 1.0 + 0.35 * Math.sin(clock.elapsedTime * 1.6);
-}
-
-function createStar() {
-    const shape = new THREE.Shape();
-    const points = 5;
-    const outerRadius = 1.5;
-    const innerRadius = 0.7;
-
-    for (let i = 0; i < points * 2; i++) {
-        const angle = (i * Math.PI) / points + Math.PI / 2;
-        const r = i % 2 === 0 ? outerRadius : innerRadius;
-        const x = Math.cos(angle) * r;
-        const y = Math.sin(angle) * r;
-        if (i === 0) shape.moveTo(x, y);
-        else shape.lineTo(x, y);
-    }
-    shape.closePath();
-
-    const geometry = new THREE.ExtrudeGeometry(shape, {
-        depth: 0.4,
-        bevelEnabled: true,
-        bevelThickness: 0.1,
-        bevelSize: 0.1,
-        bevelSegments: 2,
-    });
-    geometry.center();
-
-    const material = new THREE.MeshStandardMaterial({
-        color: 0xffdd88,
-        emissive: 0xffaa00, emissiveIntensity: 1.0,
-        metalness: 1.0, roughness: 0,
-    });
-
-    const star = new THREE.Mesh(geometry, material);
-    star.position.set(0, CONFIG.particles.treeHeight / 2 + 1.2, 0);
-    return star;
-}
-
-/** 悬浮的金色尘埃，只在「散开」状态下可见。 */
-export function createDust() {
-    const count = CONFIG.particles.dustCount;
-    if (!count) return;
-
-    const geometry = new THREE.TetrahedronGeometry(0.08, 0);
-    const material = new THREE.MeshBasicMaterial({ color: 0xffeebb, transparent: true, opacity: 0.8 });
-    const instanced = makeInstancedMesh(geometry, material, count);
-
+    createStardust();
+    balls = new T.InstancedMesh(new T.SphereGeometry(1, 20, 14),
+        new T.MeshStandardMaterial({ metalness: .65, roughness: .19 }), count);
+    balls.frustumCulled = false;
+    mainGroup.add(balls);
     for (let i = 0; i < count; i++) {
-        const holder = new THREE.Object3D();
-        holder.scale.setScalar(0.5 + Math.random());
-        particleSystem.push(new Particle(holder, 'DUST', true, { mesh: instanced, index: i }));
+        const h = .025+.88*Math.pow((i+rand())/count, 1.3);
+        ornaments.push({
+            home: polar(h, treeRadius*(1-h)*.91, i*2.4),
+            away: new T.Vector3().randomDirection().multiplyScalar(10+rand()*13),
+            size: (.18+rand()*.29)*(1-.5*h),
+        });
+    }
+    const facets = [];
+    for (let i = 0; i < 10; i++) {
+        facets.push(0,0,.55);
+        for (const j of [i+1,i]) {
+            const r = j%2 ? .63 : 1.48;
+            facets.push(r*Math.sin(j*Math.PI/5), r*Math.cos(j*Math.PI/5), 0);
+        }
+    }
+    const gem = new T.BufferGeometry();
+    gem.setAttribute('position', new T.Float32BufferAttribute(facets, 3));
+    gem.computeVertexNormals();
+    star.add(new T.Mesh(gem, new T.MeshStandardMaterial({
+        color: 0xffd05b, emissive: 0xd8820f, metalness: .52, roughness: .28,
+    })));
+    glow(star, 10, 0xffa02b, .25);
+    glow(star, 3, 0xffd271, .36).position.z = .65;
+    glow(orb, 4, 0xffcb64, .6);
+    glow(orb, 1.3, 0xfffedd, 1);
+    star.position.y = 13;
+    scene.add(star, floor);
+    mainGroup.add(orb);
+    floor.position.y = -12.7;
+    glow(floor, 1, 0xffaa54, .32).scale.set(26, 4, 1);
+    glow(floor, 1, 0xffd774, .42).scale.set(15, 1.2, 1);
+    setTheme(STATE.theme);
+}
+
+export function syncPixelSize() {
+    uniforms.pixels.value = renderer.domElement.height * .098;
+}
+
+export function updateTree(dt, time, reveal) {
+    const u = uniforms;
+    u.time.value = time;
+    syncPixelSize();
+    u.reveal.value = reveal;
+    u.spread.value = T.MathUtils.damp(u.spread.value, STATE.mode === 'TREE' ? 0 : 1, 3.7, dt);
+    const spread = u.spread.value;
+    ornaments.forEach(({ home, away, size }, i) => {
+        dummy.position.lerpVectors(home, away, spread);
+        const start = (home.y/treeHeight+.5)*.84;
+        dummy.scale.setScalar(size * T.MathUtils.smoothstep(reveal, start, start+.16));
+        dummy.updateMatrix();
+        balls.setMatrixAt(i, dummy.matrix);
+    });
+    balls.instanceMatrix.needsUpdate = true;
+    star.scale.setScalar((1-spread) * T.MathUtils.smoothstep(reveal, .91, 1) * (1+.045*Math.sin(time*3)));
+    star.quaternion.copy(camera.quaternion);
+    floor.visible = spread < .6 && reveal > .02;
+    orb.visible = reveal > 0 && reveal < 1;
+    if (orb.visible) {
+        const progress = T.MathUtils.smoothstep(reveal, 0, .085);
+        orb.position.copy(ribbon(reveal)).multiplyScalar(progress);
+        orb.position.y += (1-progress)*(-6);
     }
 }

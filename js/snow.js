@@ -30,7 +30,7 @@ export function createSnow() {
         positions[i * 3 + 1] = THREE.MathUtils.randFloatSpread(AREA.y);
         positions[i * 3 + 2] = THREE.MathUtils.randFloatSpread(AREA.z);
 
-        fallSpeeds[i] = 6 + Math.random() * 12;   // 单位/秒
+        fallSpeeds[i] = 1.1 + Math.random() * 2.2;   // 单位/秒
         swayAmounts[i] = 0.1 + Math.random() * 0.5;
     }
 
@@ -39,10 +39,10 @@ export function createSnow() {
 
     const material = new THREE.PointsMaterial({
         color: 0xffffff,
-        size: 0.4,
+        size: 0.33,
         map: createSnowflakeTexture(),
         transparent: true,
-        opacity: 0.8,
+        opacity: 0.82,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
     });

@@ -1,18 +1,21 @@
-/**
- * MediaPipe 手势识别。
- *
- * 设计前提：这一整块都是「锦上添花」。没有摄像头、用户拒绝授权、CDN 连不上，
- * 都只会让手势失效，绝不能影响 3D 场景的渲染 —— 旧版本把 `await initMediaPipe()`
- * 放在 init() 里且没有兜底，模型下载一失败就永远停在 loading 界面。
- */
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
 import { CONFIG, STATE } from './config.js';
 import { particleSystem } from './particle.js';
 import { setStatus, setDebug } from './ui.js';
 
-const WASM_PATH = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm';
-const MODEL_PATH =
-    'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const WASM_PATH = './vendor/mediapipe/wasm';
+const MODEL_PATH = './vendor/hand_landmarker.task';
+let frame;
+export function stopGestures() {
+    cancelAnimationFrame(frame);
+    video?.removeEventListener('loadeddata', predictWebcam);
+    video?.srcObject?.getTracks().forEach(track => track.stop());
+    if (video) video.srcObject = null;
+    handLandmarker?.close();
+    handLandmarker = null;
+    STATE.hand.detected = false;
+    document.getElementById('webcam-wrapper').hidden = true;
+}
 
 const MODE_LABEL = {
     TREE: '握拳 · 聚成树',
@@ -34,11 +37,12 @@ export async function initGestures() {
 
     try {
         const vision = await FilesetResolver.forVisionTasks(WASM_PATH);
-        handLandmarker = await HandLandmarker.createFromOptions(vision, {
-            baseOptions: { modelAssetPath: MODEL_PATH, delegate: 'GPU' },
+        const create = delegate => HandLandmarker.createFromOptions(vision, {
+            baseOptions: { modelAssetPath: MODEL_PATH, delegate },
             runningMode: 'VIDEO',
             numHands: 1,
         });
+        handLandmarker = await create('GPU').catch(() => create('CPU'));
     } catch (err) {
         console.warn('[tree] 手势模型加载失败，仅鼠标模式可用', err);
         disableWebcamUI('手势模型加载失败 · 鼠标仍可操作');
@@ -54,6 +58,7 @@ export async function initGestures() {
         const stream = await navigator.mediaDevices.getUserMedia({
             video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } },
         });
+        document.getElementById('webcam-wrapper').hidden = false;
         video.srcObject = stream;
         video.addEventListener('loadeddata', predictWebcam, { once: true });
         setStatus('摄像头已开启，伸手试试');
@@ -66,17 +71,16 @@ export async function initGestures() {
 }
 
 function disableWebcamUI(message) {
-    const wrapper = document.getElementById('webcam-wrapper');
-    if (wrapper) wrapper.style.display = 'none';
+    stopGestures();
     setStatus(message);
 }
 
 function predictWebcam() {
     // rAF 必须排在最前：一旦 detectForVideo 抛错（video 尚未就绪、GPU 上下文
     // 丢失、ROI 异常），循环就再也排不上队，手势会在余下的整个会话里静默失效。
-    requestAnimationFrame(predictWebcam);
+    frame = requestAnimationFrame(predictWebcam);
 
-    if (!handLandmarker || video.currentTime === lastVideoTime) return;
+    if (STATE.intro || !handLandmarker || video.currentTime === lastVideoTime) return;
     lastVideoTime = video.currentTime;
 
     try {
@@ -144,12 +148,9 @@ function processGestures(result) {
         STATE.mode = 'TREE';
         STATE.focusTarget = null;
     } else if (pinchRatio < g.pinchRatio) {
-        if (STATE.mode !== 'FOCUS') {
+        if (particleSystem.length && STATE.mode !== 'FOCUS') {
             STATE.mode = 'FOCUS';
-            const photos = particleSystem.filter((p) => p.type === 'PHOTO');
-            STATE.focusTarget = photos.length
-                ? photos[Math.floor(Math.random() * photos.length)].mesh
-                : null;
+            STATE.focusTarget = particleSystem[Math.floor(Math.random() * particleSystem.length)].mesh;
         }
     } else if (extensionRatio > g.openExtensionRatio) {
         STATE.mode = 'SCATTER';

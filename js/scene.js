@@ -1,125 +1,84 @@
-/**
- * Three.js 场景搭建：渲染器、相机、灯光、环境贴图、Bloom 后期、鼠标轨道控制。
- *
- * 这里导出的 scene / camera / mainGroup 等是 ES Module 的 live binding，
- * 其他模块 import 后拿到的始终是 initScene() 赋值之后的实例。
- */
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-
 import { CONFIG, STATE } from './config.js';
 
-export let scene;
-export let camera;
-export let renderer;
-export let composer;
-export let controls;
-/** 整棵树（装饰物 + 金尘 + 照片）都挂在这个 group 上，方便整体旋转。 */
-export let mainGroup;
-
+export const scene = new THREE.Scene();
+export const camera = new THREE.PerspectiveCamera(30, 1, 0.5, 400);
+export const mainGroup = new THREE.Group();
 export const clock = new THREE.Clock();
+export let renderer, controls;
 
 export function initScene() {
-    const container = document.getElementById('canvas-container');
-
-    scene = new THREE.Scene();
-    scene.background = new THREE.Color(CONFIG.colors.bg);
-    scene.fog = new THREE.FogExp2(CONFIG.colors.fog, 0.015);
-
-    camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.1, 1000);
-    camera.position.set(0, 2, CONFIG.camera.z);
-
-    renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
-    renderer.setSize(window.innerWidth, window.innerHeight);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, CONFIG.render.pixelRatio));
-    renderer.toneMapping = THREE.ReinhardToneMapping;
-    renderer.toneMappingExposure = 2.2;
-    container.appendChild(renderer.domElement);
-
-    mainGroup = new THREE.Group();
+    renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, CONFIG.particles.pixelRatio));
+    document.querySelector('main').append(renderer.domElement);
     scene.add(mainGroup);
+    scene.background = new THREE.Color(0x030c22);
 
-    setupEnvironment();
-    setupLights();
-    setupControls();
-    setupPostProcessing();
+    // 背景始终贴合屏幕，转动相机时不会跟随树身移动。
+    const sky = new THREE.TextureLoader().load('./assets/night.png');
+    sky.colorSpace = THREE.SRGBColorSpace;
+    const backdrop = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
+        uniforms: { sky: { value: sky }, tint: { value: new THREE.Color() }, crop: { value: 1 }, ground: { value: .2 } },
+        vertexShader: `varying vec2 vUv;
+            void main() { vUv = uv; gl_Position = vec4(position.xy, 1., 1.); }`,
+        fragmentShader: `varying vec2 vUv;
+            uniform sampler2D sky;
+            uniform vec3 tint;
+            uniform float crop, ground;
+            void main() {
+                float y = vUv.y < ground ? .16*vUv.y/ground : .16+.84*(vUv.y-ground)/(1.-ground);
+                vec2 uv = vec2(.5 + (vUv.x-.5)*crop, y);
+                vec3 c = texture2D(sky, uv).rgb;
+                gl_FragColor = vec4(c*tint + (1.-tint.g)*c.b*tint*.32,1.);
+                #include <colorspace_fragment>
+            }`,
+        depthWrite: false, depthTest: false,
+    }));
+    backdrop.name = 'backdrop';
+    backdrop.frustumCulled = false;
+    backdrop.renderOrder = -10;
+    scene.add(backdrop);
 
-    window.addEventListener('resize', onResize);
-}
-
-function setupEnvironment() {
     const pmrem = new THREE.PMREMGenerator(renderer);
-    scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    const room = new RoomEnvironment();
+    scene.environment = pmrem.fromScene(room, 0.04).texture;
+    room.dispose();
     pmrem.dispose();
-}
+    const light = new THREE.DirectionalLight(0xffe4af, 2.2);
+    light.position.set(-5, 9, 6);
+    scene.add(light, new THREE.HemisphereLight(0xfff4de, 0x6071ae, 1));
 
-function setupLights() {
-    scene.add(new THREE.AmbientLight(0xffffff, 0.6));
-
-    const innerLight = new THREE.PointLight(0xffaa00, 2, 20);
-    innerLight.position.set(0, 5, 0);
-    mainGroup.add(innerLight);
-
-    const spotGold = new THREE.SpotLight(0xffcc66, 1200);
-    spotGold.position.set(30, 40, 40);
-    spotGold.angle = 0.5;
-    spotGold.penumbra = 0.5;
-    scene.add(spotGold);
-
-    // 蓝色背光，营造月光感
-    const spotBlue = new THREE.SpotLight(0x6688ff, 800);
-    spotBlue.position.set(-30, 20, -30);
-    scene.add(spotBlue);
-
-    const fill = new THREE.DirectionalLight(0xffeebb, 0.8);
-    fill.position.set(0, 0, 50);
-    scene.add(fill);
-}
-
-/**
- * 鼠标 / 触摸控制。
- * 之前的版本 import 了 OrbitControls 却从未实例化，所以没有摄像头时整个项目是不能交互的。
- */
-function setupControls() {
     controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
-    controls.dampingFactor = 0.06;
     controls.enablePan = false;
-    controls.minDistance = CONFIG.camera.minDistance;
-    controls.maxDistance = CONFIG.camera.maxDistance;
-    controls.target.set(0, 2, 0);
-
-    // 用户拖拽时暂停树的自转，松手后恢复，避免两种旋转叠加导致晕眩。
+    controls.minPolarAngle = 1.14;
+    controls.maxPolarAngle = 1.92;
     controls.addEventListener('start', () => { STATE.userControllingCamera = true; });
     controls.addEventListener('end', () => { STATE.userControllingCamera = false; });
-
-    controls.update();
+    window.addEventListener('resize', resize);
+    resize();
 }
 
-function setupPostProcessing() {
-    // Bloom 在所有档位都保留：这套「香槟金辉光」是项目的整个视觉基调，
-    // 关掉之后画面会立刻发灰发平。它的开销主要跟分辨率走，
-    // 所以低配档是靠降 pixelRatio 和粒子数来省，而不是砍掉辉光。
-    const bloomPass = new UnrealBloomPass(
-        new THREE.Vector2(window.innerWidth, window.innerHeight),
-        1.5, 0.4, 0.85
-    );
-    bloomPass.threshold = 0.65;
-    bloomPass.strength = 0.5;
-    bloomPass.radius = 0.4;
-
-    composer = new EffectComposer(renderer);
-    composer.addPass(new RenderPass(scene, camera));
-    composer.addPass(bloomPass);
-}
-
-function onResize() {
-    camera.aspect = window.innerWidth / window.innerHeight;
+function resize() {
+    camera.aspect = innerWidth / innerHeight;
     camera.updateProjectionMatrix();
-    renderer.setSize(window.innerWidth, window.innerHeight);
-    composer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setSize(innerWidth, innerHeight);
+    scene.getObjectByName('backdrop').material.uniforms.crop.value = Math.min(1, camera.aspect * .82);
+    resetCamera();
+}
+
+export function resetCamera() {
+    // 给顶部祝福与底部工具栏各留出空间，窄屏同时按树宽取景。
+    const top = innerWidth <= 900 && innerHeight > 620 ? .24 : .20;
+    const bottom = Math.max(.15, (innerHeight <= 620 ? 66 : 137) / innerHeight);
+    const height = Math.max(29/(1-top-bottom), 22.6/camera.aspect);
+    scene.getObjectByName('backdrop').material.uniforms.ground.value = .5 - (top-bottom)/2 - 12.8/height + .032;
+    const distance = height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
+    controls.minDistance = distance * .44;
+    controls.maxDistance = distance * 1.7;
+    controls.target.set(0, height*(top-bottom)/2 + .3, 0);
+    camera.position.set(0, controls.target.y + 3, distance);
+    controls.update();
 }
